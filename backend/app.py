@@ -149,6 +149,7 @@ def _me(acc: dict) -> dict:
 
 
 SAMPLE_LIST = BASE.parent / "sample_uploads" / "pensioner_list.csv"
+SEED_STATE = {"ok": False, "tried": 0.0}  # sample office ready? (if not, a failed family check retries it once a minute)
 
 
 async def _seed_sample_office(client: httpx.AsyncClient) -> str:
@@ -183,18 +184,26 @@ async def _seed_sample_office(client: httpx.AsyncClient) -> str:
         acc = db.account_by_email(email)
         note = "sample office created"
     ws = db.get_workspace(acc["workspace_id"])
-    if db.lookup_ids(ws["id"]) or not SAMPLE_LIST.exists():
+    if not SAMPLE_LIST.exists():
         return note
+    # Re-check the sample pensioners' fingerprints on every start. They are rebuilt with THIS server's secret, so the
+    # family check keeps working even if fingerprints are missing or were made with a different secret.
     res = await client.get(N8N["OVERVIEW"], params={"dataset": ws["key"]})
     ids = {p["name"].lower(): p["id"] for p in (res.json().get("pensioners") or [])}
-    made = 0
+    have = {r["pensioner_id"]: r["fingerprint"] for r in db._con.execute(
+        "SELECT pensioner_id, fingerprint FROM family_lookup WHERE workspace_id = ?", (ws["id"],))}
+    ready = fixed = 0
     with SAMPLE_LIST.open(encoding="utf-8-sig") as f:
         for row in csv.DictReader(f):
             pid, dob = ids.get((row.get("name") or "").strip().lower()), parse_date(row.get("date_of_birth") or "")
             if pid and dob and digits(row.get("ppo_number")):
-                db.set_lookup(ws["id"], int(pid), _fingerprint(digits(row["ppo_number"]), dob.isoformat()))
-                made += 1
-    return f"{note}; family status check turned on for {made} sample pensioners"
+                fp = _fingerprint(digits(row["ppo_number"]), dob.isoformat())
+                if have.get(int(pid)) != fp:
+                    db.set_lookup(ws["id"], int(pid), fp)
+                    fixed += 1
+                ready += 1
+    SEED_STATE["ok"] = ready > 0
+    return f"{note}; family status check ready for {ready} sample pensioners ({fixed} fingerprints rebuilt)"
 
 
 @asynccontextmanager
@@ -809,6 +818,14 @@ async def status_lookup(body: StatusLookupIn, request: Request, response: Respon
             fields["date_of_birth"] = "Choose the date of birth."
         return JSONResponse({"detail": "Please check what you typed.", "fields": fields, "code": "invalid"}, status_code=422)
     found = db.find_lookup(_fingerprint(ppo, dob.isoformat()))
+    if not found and not SEED_STATE["ok"] and time.time() - SEED_STATE["tried"] > 60 and os.getenv("SEED_OFFICE_EMAIL", "").strip():
+        # The sample office could not be prepared at start-up (e.g. n8n was still waking up): try once more now.
+        SEED_STATE["tried"] = time.time()
+        try:
+            print("[lookup] sample office retry:", await _seed_sample_office(request.app.state.http), flush=True)
+        except Exception as exc:
+            print("[lookup] sample office retry failed:", exc, flush=True)
+        found = db.find_lookup(_fingerprint(ppo, dob.isoformat()))
     if not found:
         left, wait = db.lookup_failed(client)
         if wait:
